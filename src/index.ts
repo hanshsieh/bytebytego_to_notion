@@ -824,6 +824,10 @@ async function appendBlocks(
   blocks: InternalBlock[],
 ): Promise<void> {
   for (const [index, block] of blocks.entries()) {
+    if (isCancelled) {
+      throw new Error("Cancelled");
+    }
+
     if (block.kind === "notion") {
       const children = [block.block].filter(Boolean);
       if (children.length === 0) {
@@ -861,6 +865,9 @@ async function appendBlocks(
     }
 
     for (let i = 0; i < restRows.length; i += 90) {
+      if (isCancelled) {
+        throw new Error("Cancelled");
+      }
       const chunk = restRows.slice(i, i + 90);
       if (chunk.length === 0) {
         continue;
@@ -950,6 +957,9 @@ async function processChapter(
     return { chapter, chapterStatus: { status: "completed" } };
   } catch (err) {
     existingChapterNumbers.delete(chapter.chapter);
+    if (isCancelled) {
+      return { chapter, chapterStatus: { status: "cancelled" } };
+    }
     return {
       chapter,
       chapterStatus: { status: "error", reason: err instanceof Error ? err.message : String(err) },
