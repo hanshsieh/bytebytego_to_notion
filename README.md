@@ -51,3 +51,9 @@ npx tsx src/index.ts --config ./config.json
 ```bash
 npx tsx src/index.ts --config ./config.json --start-chapter 12
 ```
+
+- Process a chapter range (inclusive):
+
+```bash
+npx tsx src/index.ts --config ./config.json --start-chapter 5 --end-chapter 12
+```

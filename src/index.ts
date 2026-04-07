@@ -10,6 +10,7 @@ type Args = {
   configPath: string;
   dryRun: boolean;
   startChapter: number;
+  endChapter: number | null;
 };
 
 const configSchema = z.object({
@@ -25,6 +26,7 @@ type Chapter = {
   chapter: number;
   title: string;
   url: string;
+  isFree: boolean | null;
 };
 
 type NotionTarget = {
@@ -45,6 +47,7 @@ function parseArgs(argv: string[]): Args {
   let configPath = "./config.json";
   let dryRun = false;
   let startChapter = 0;
+  let endChapter: number | null = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -65,7 +68,7 @@ function parseArgs(argv: string[]): Args {
 
     if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: npm start -- [--config ./config.json] [--dry-run] [--start-chapter 0]",
+        "Usage: npm start -- [--config ./config.json] [--dry-run] [--start-chapter 0] [--end-chapter 30]",
       );
       process.exit(0);
     }
@@ -84,6 +87,20 @@ function parseArgs(argv: string[]): Args {
       continue;
     }
 
+    if (arg === "--end-chapter") {
+      const value = argv[i + 1];
+      if (!value) {
+        throw new Error("--end-chapter requires an integer value");
+      }
+      const parsed = Number.parseInt(value, 10);
+      if (!Number.isInteger(parsed) || parsed < 0) {
+        throw new Error("--end-chapter must be an integer >= 0");
+      }
+      endChapter = parsed;
+      i += 1;
+      continue;
+    }
+
     if (!arg.startsWith("-")) {
       configPath = arg;
       continue;
@@ -92,7 +109,11 @@ function parseArgs(argv: string[]): Args {
     throw new Error(`Unknown argument: ${arg}`);
   }
 
-  return { configPath, dryRun, startChapter };
+  if (endChapter !== null && endChapter < startChapter) {
+    throw new Error("--end-chapter must be greater than or equal to --start-chapter");
+  }
+
+  return { configPath, dryRun, startChapter, endChapter };
 }
 
 async function loadConfig(configPath: string): Promise<AppConfig> {
@@ -140,13 +161,30 @@ async function fetchHtml(url: string, cookie: string): Promise<string> {
   return res.text();
 }
 
+function isLoginFallbackPage(html: string): boolean {
+  const $ = cheerio.load(html);
+  const nextDataRaw = $("script#__NEXT_DATA__").html();
+  if (!nextDataRaw) {
+    return false;
+  }
+
+  try {
+    const nextData = JSON.parse(nextDataRaw) as { page?: string };
+    return nextData.page === "/login";
+  } catch {
+    return false;
+  }
+}
+
 function parseChaptersFromHtml(html: string, coursePrefix: string): Chapter[] {
   const $ = cheerio.load(html);
   const nextDataRaw = $("script#__NEXT_DATA__").html();
   if (nextDataRaw) {
     try {
       const nextData = JSON.parse(nextDataRaw) as {
-        props?: { pageProps?: { toc?: Array<{ chapter?: number; title?: string; id?: string }> } };
+        props?: {
+          pageProps?: { toc?: Array<{ chapter?: number; title?: string; id?: string; free?: boolean }> };
+        };
       };
       const toc = nextData.props?.pageProps?.toc ?? [];
       if (toc.length > 0) {
@@ -156,6 +194,7 @@ function parseChaptersFromHtml(html: string, coursePrefix: string): Chapter[] {
             chapter: typeof item.chapter === "number" ? item.chapter : index,
             title: item.title?.trim() || item.id || `Chapter ${index}`,
             url: `${coursePrefix}/${item.id}`,
+            isFree: typeof item.free === "boolean" ? item.free : null,
           }));
       }
     } catch {
@@ -191,6 +230,7 @@ function parseChaptersFromHtml(html: string, coursePrefix: string): Chapter[] {
         .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
         .join(" "),
       url,
+      isFree: null,
     };
   });
 
@@ -595,6 +635,35 @@ function toTableRow(cells: string[]): Record<string, unknown> {
   };
 }
 
+function hasMeaningfulBlocks(blocks: InternalBlock[]): boolean {
+  for (const block of blocks) {
+    if (block.kind === "table") {
+      if (block.rows.length > 0) {
+        return true;
+      }
+      continue;
+    }
+
+    const type = String(block.block.type ?? "");
+    if (type !== "paragraph") {
+      return true;
+    }
+
+    const paragraph = block.block.paragraph as
+      | { rich_text?: Array<{ text?: { content?: string } }> }
+      | undefined;
+    const texts = paragraph?.rich_text ?? [];
+    const merged = texts
+      .map((item) => item?.text?.content ?? "")
+      .join("")
+      .trim();
+    if (merged.length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function ensureDatabaseSchema(
   notion: Client,
   databaseId: string,
@@ -792,19 +861,40 @@ async function main(): Promise<void> {
     throw new Error("No chapter links found. Please verify ebookUrl and cookie.");
   }
   const chapterLinksToProcess = chapterLinks.filter(
-    (item) => item.chapter >= args.startChapter,
+    (item) =>
+      item.chapter >= args.startChapter &&
+      (args.endChapter === null || item.chapter <= args.endChapter),
   );
+  const endLabel = args.endChapter === null ? "last" : String(args.endChapter);
   console.log(
-    `Found ${chapterLinks.length} chapter links. Starting from chapter ${args.startChapter}, processing ${chapterLinksToProcess.length} chapters.`,
+    `Found ${chapterLinks.length} chapter links. Processing chapters ${args.startChapter}..${endLabel} (inclusive), total ${chapterLinksToProcess.length}.`,
   );
 
   console.log(`[3/4] Downloading and parsing chapter content`);
   const chapterData: Array<{ chapter: Chapter; blocks: InternalBlock[] }> = [];
   for (const fallback of chapterLinksToProcess) {
+    if (fallback.isFree === false) {
+      throw new Error(
+        `Encountered non-free chapter [${fallback.chapter}] ${fallback.title} (${fallback.url}). Stopping as requested.`,
+      );
+    }
+
     const html = await fetchHtml(fallback.url, config.cookie);
+    if (isLoginFallbackPage(html)) {
+      throw new Error(
+        `Failed to access free chapter [${fallback.chapter}] ${fallback.title} (${fallback.url}): redirected to login. Please refresh cookie.`,
+      );
+    }
+
     const chapter = parseChapterMeta(html, fallback);
     const rendered = renderChapterContentFromNextData(html);
     const blocks = htmlToBlocks(rendered ?? html, fallback.url);
+    if (!hasMeaningfulBlocks(blocks)) {
+      console.warn(
+        `Skipping chapter with no meaningful content blocks: [${chapter.chapter}] ${chapter.title} (${chapter.url})`,
+      );
+      continue;
+    }
     chapterData.push({ chapter, blocks });
     console.log(
       `- [${String(chapter.chapter).padStart(2, "0")}] ${chapter.title} | blocks: ${blocks.length}`,
