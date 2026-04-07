@@ -285,16 +285,6 @@ function renderChapterContentFromNextData(html: string): string | null {
   }
 
   try {
-    const requiredComponents = new Set<string>();
-    const reg = /Z\("([^"]+)"(?:,!0)?\)/g;
-    let matched = reg.exec(code);
-    while (matched) {
-      requiredComponents.add(matched[1]);
-      matched = reg.exec(code);
-    }
-    requiredComponents.delete("components");
-    requiredComponents.delete("object");
-
     const factory = new Function("_jsx_runtime", "React", `${code}`);
     const moduleObj = factory(jsxRuntime, React) as {
       default?: (props?: Record<string, unknown>) => unknown;
@@ -304,41 +294,66 @@ function renderChapterContentFromNextData(html: string): string | null {
       return null;
     }
 
-    const dynamicComponents: Record<string, (props: Record<string, unknown>) => any> = {};
-    for (const name of requiredComponents) {
-      dynamicComponents[name] = (props) => {
-        const children = props?.children ?? null;
-        const lowered = name.toLowerCase();
-        if (lowered === "image" || lowered === "img") {
-          return React.createElement("img", {
-            src: String(props?.src ?? ""),
-            alt: String(props?.alt ?? ""),
-          });
-        }
-        if (lowered === "figure") {
-          return React.createElement(
-            "figure",
-            null,
-            children as any,
-            props?.caption
-              ? React.createElement("figcaption", null, String(props.caption))
-              : null,
-          );
-        }
-        if (lowered === "code") {
-          const codeText =
-            typeof props?.code === "string" ? props.code : String(children ?? "");
-          return React.createElement(
-            "pre",
-            null,
-            React.createElement("code", null, codeText),
-          );
-        }
-        if (lowered === "table") {
-          return React.createElement("table", null, children as any);
-        }
-        return React.createElement("div", { "data-component": name }, children as any);
-      };
+    const makeDynamicComponent = (name: string) => (props: Record<string, unknown>) => {
+      const children = props?.children ?? null;
+      const lowered = name.toLowerCase();
+      if (lowered === "image" || lowered === "img") {
+        return React.createElement("img", {
+          src: String(props?.src ?? ""),
+          alt: String(props?.alt ?? ""),
+        });
+      }
+      if (lowered === "figure") {
+        return React.createElement(
+          "figure",
+          null,
+          children as any,
+          props?.caption
+            ? React.createElement("figcaption", null, String(props.caption))
+            : null,
+        );
+      }
+      if (lowered === "code") {
+        const codeText =
+          typeof props?.code === "string" ? props.code : String(children ?? "");
+        return React.createElement(
+          "pre",
+          null,
+          React.createElement("code", null, codeText),
+        );
+      }
+      if (lowered === "table") {
+        return React.createElement("table", null, children as any);
+      }
+      return React.createElement("div", { "data-component": name }, children as any);
+    };
+
+    const dynamicComponents: Record<string, unknown> = {};
+    const defaultComponentNames = [
+      "Figure",
+      "Image",
+      "Code",
+      "Table",
+      "Callout",
+      "Quiz",
+      "Youtube",
+      "Video",
+      "Tweet",
+      "Mermaid",
+    ];
+    for (const name of defaultComponentNames) {
+      dynamicComponents[name] = makeDynamicComponent(name);
+    }
+
+    // Extract component names from compiled MDX guard calls like fn("Figure",!0)
+    const requiredReg = /[A-Za-z_$][A-Za-z0-9_$]*\("([A-Z][A-Za-z0-9_]*)",!0\)/g;
+    let matched = requiredReg.exec(code);
+    while (matched) {
+      const name = matched[1];
+      if (!dynamicComponents[name]) {
+        dynamicComponents[name] = makeDynamicComponent(name);
+      }
+      matched = requiredReg.exec(code);
     }
 
     return renderToStaticMarkup(
@@ -773,11 +788,14 @@ async function appendBlocks(
   notion: Client,
   parentId: string,
   blocks: InternalBlock[],
+  onBlockProcessed?: (blockNumber: number, totalBlocks: number) => void,
 ): Promise<void> {
   for (const [index, block] of blocks.entries()) {
+    const blockNumber = index + 1;
     if (block.kind === "notion") {
       const children = [block.block].filter(Boolean);
       if (children.length === 0) {
+        onBlockProcessed?.(blockNumber, blocks.length);
         continue;
       }
       try {
@@ -789,6 +807,7 @@ async function appendBlocks(
         const message = error instanceof Error ? error.message : String(error);
         console.warn(`Skipping unwritable block (index=${index}): ${message}`);
       }
+      onBlockProcessed?.(blockNumber, blocks.length);
       continue;
     }
 
@@ -816,11 +835,13 @@ async function appendBlocks(
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.warn(`Skipping table block that could not be created (index=${index}): ${message}`);
+      onBlockProcessed?.(blockNumber, blocks.length);
       continue;
     }
 
     if (!tableId) {
       console.warn(`Skipping table block (index=${index}), reason: missing table id`);
+      onBlockProcessed?.(blockNumber, blocks.length);
       continue;
     }
 
@@ -839,6 +860,7 @@ async function appendBlocks(
         console.warn(`Skipping table row chunk (index=${index}, chunk=${i}): ${message}`);
       }
     }
+    onBlockProcessed?.(blockNumber, blocks.length);
   }
 }
 
@@ -914,8 +936,13 @@ async function main(): Promise<void> {
       continue;
     }
 
+    console.log(`Importing chapter: [${chapter.chapter}] ${chapter.title}`);
     const page = await createChapterPage(notion, notionTarget, chapter);
-    await appendBlocks(notion, page.id, blocks);
+    process.stdout.write("  ");
+    await appendBlocks(notion, page.id, blocks, (blockNumber) => {
+      process.stdout.write(`${blockNumber}...`);
+    });
+    process.stdout.write("\n");
     existingChapterNumbers.add(chapter.chapter);
     console.log(`Imported chapter: [${chapter.chapter}] ${chapter.title}`);
   }
