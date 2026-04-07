@@ -1,5 +1,6 @@
 import { Client } from "@notionhq/client";
 import * as cheerio from "cheerio";
+import pThrottle from "p-throttle";
 import type { AnyNode, Element, Text as DomText } from "domhandler";
 import { readFile } from "node:fs/promises";
 import React from "react";
@@ -471,26 +472,60 @@ function chunkText(
   return parts;
 }
 
-type InlineStyleState = { bold: boolean; italic: boolean };
+type InlineSegment = {
+  content: string;
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strikethrough: boolean;
+  code: boolean;
+};
+
+type InlineStyleState = Omit<InlineSegment, "content">;
+
+function segmentFromState(state: InlineStyleState, content: string): InlineSegment {
+  return { content, ...state };
+}
 
 function mergeInlineStyle(state: InlineStyleState, tagName: string): InlineStyleState {
   const t = tagName.toLowerCase();
   return {
     bold: state.bold || t === "strong" || t === "b",
     italic: state.italic || t === "em" || t === "i",
+    underline: state.underline || t === "u" || t === "ins",
+    strikethrough: state.strikethrough || t === "s" || t === "strike" || t === "del",
+    code: state.code || t === "code",
   };
 }
+
+function sameInlineStyle(a: InlineStyleState, b: InlineStyleState): boolean {
+  return (
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.strikethrough === b.strikethrough &&
+    a.code === b.code
+  );
+}
+
+const INITIAL_INLINE_STYLE: InlineStyleState = {
+  bold: false,
+  italic: false,
+  underline: false,
+  strikethrough: false,
+  code: false,
+};
 
 function walkNodesToSegments(
   nodes: AnyNode[],
   state: InlineStyleState,
-  out: Array<{ content: string; bold: boolean; italic: boolean }>,
+  out: InlineSegment[],
 ): void {
   for (const n of nodes) {
     if (n.type === "text") {
       const data = (n as DomText).data;
       if (data) {
-        out.push({ content: data, bold: state.bold, italic: state.italic });
+        out.push(segmentFromState(state, data));
       }
       continue;
     }
@@ -503,7 +538,7 @@ function walkNodesToSegments(
       continue;
     }
     if (tag === "br") {
-      out.push({ content: " ", bold: state.bold, italic: state.italic });
+      out.push(segmentFromState(state, " "));
       continue;
     }
     const next = mergeInlineStyle(state, tag);
@@ -513,17 +548,15 @@ function walkNodesToSegments(
   }
 }
 
-function mergeAdjacentSameStyle(
-  segments: Array<{ content: string; bold: boolean; italic: boolean }>,
-): Array<{ content: string; bold: boolean; italic: boolean }> {
+function mergeAdjacentSameStyle(segments: InlineSegment[]): InlineSegment[] {
   if (segments.length === 0) {
     return [];
   }
-  const out: Array<{ content: string; bold: boolean; italic: boolean }> = [{ ...segments[0]! }];
+  const out: InlineSegment[] = [{ ...segments[0]! }];
   for (let i = 1; i < segments.length; i++) {
     const cur = segments[i]!;
     const prev = out[out.length - 1]!;
-    if (prev.bold === cur.bold && prev.italic === cur.italic) {
+    if (sameInlineStyle(prev, cur)) {
       prev.content += cur.content;
     } else {
       out.push({ ...cur });
@@ -538,7 +571,7 @@ type RichTextFromHtmlOptions = {
 };
 
 function segmentsToNotionRichText(
-  segments: Array<{ content: string; bold: boolean; italic: boolean }>,
+  segments: InlineSegment[],
   options: RichTextFromHtmlOptions = {},
 ): NotionRichText {
   const collapseWs = !options.preserveWhitespace;
@@ -547,25 +580,29 @@ function segmentsToNotionRichText(
     merged = mergeAdjacentSameStyle(
       merged.map((s) => ({
         ...s,
-        content: s.content.replace(/\s+/g, " "),
+        content: s.code ? s.content : s.content.replace(/\s+/g, " "),
       })),
     );
   }
   if (merged.length > 0) {
     const first = merged[0]!;
     const last = merged[merged.length - 1]!;
-    first.content = first.content.trimStart();
-    last.content = last.content.trimEnd();
+    if (!first.code) {
+      first.content = first.content.trimStart();
+    }
+    if (!last.code) {
+      last.content = last.content.trimEnd();
+    }
   }
   merged = merged.filter((s) => s.content.length > 0);
 
-  const parts: Array<{ content: string; bold: boolean; italic: boolean }> = [];
+  const parts: InlineSegment[] = [];
   for (const s of merged) {
     const chunks = chunkText(s.content, 1800, {
-      preserveWhitespace: options.preserveWhitespace === true,
+      preserveWhitespace: options.preserveWhitespace === true || s.code,
     });
     for (const content of chunks) {
-      parts.push({ content, bold: s.bold, italic: s.italic });
+      parts.push({ ...s, content });
     }
   }
 
@@ -573,7 +610,7 @@ function segmentsToNotionRichText(
   if (options.maxTotalChars != null) {
     const max = options.maxTotalChars;
     let total = 0;
-    const next: typeof parts = [];
+    const next: InlineSegment[] = [];
     for (const s of parts) {
       if (total >= max) {
         break;
@@ -597,18 +634,18 @@ function segmentsToNotionRichText(
     return [{ type: "text", text: { content: " " } }];
   }
 
-  return capped.map(({ content, bold, italic }) => {
+  return capped.map(({ content, bold, italic, underline, strikethrough, code }) => {
     const item: Record<string, unknown> = {
       type: "text",
       text: { content },
     };
-    if (bold || italic) {
+    if (bold || italic || underline || strikethrough || code) {
       item.annotations = {
         bold,
         italic,
-        strikethrough: false,
-        underline: false,
-        code: false,
+        strikethrough,
+        underline,
+        code,
         color: "default",
       };
     }
@@ -630,9 +667,9 @@ function cheerioElementToRichText(
   if (!el || el.type !== "tag") {
     return textToRichText(node.text(), options);
   }
-  const segments: Array<{ content: string; bold: boolean; italic: boolean }> = [];
+  const segments: InlineSegment[] = [];
   if (el.childNodes?.length) {
-    walkNodesToSegments(el.childNodes as AnyNode[], { bold: false, italic: false }, segments);
+    walkNodesToSegments(el.childNodes as AnyNode[], { ...INITIAL_INLINE_STYLE }, segments);
   }
   if (segments.length === 0) {
     return textToRichText(node.text(), options);
@@ -952,6 +989,19 @@ function hasMeaningfulBlocks(blocks: InternalBlock[]): boolean {
   return false;
 }
 
+/** Notion integration tier is capped at ~3 requests per second; throttle all HTTP calls via custom fetch. */
+function createNotionClient(auth: string): Client {
+  type NotionClientOptions = NonNullable<ConstructorParameters<typeof Client>[0]>;
+  type NotionFetch = NonNullable<NotionClientOptions["fetch"]>;
+  const baseFetch = globalThis.fetch.bind(globalThis) as NotionFetch;
+  const limitedFetch = pThrottle({
+    limit: 3,
+    interval: 1000,
+    strict: true,
+  })((url, init) => baseFetch(url, init)) as NotionFetch;
+  return new Client({ auth, fetch: limitedFetch });
+}
+
 async function ensureDatabaseSchema(
   notion: Client,
   databaseId: string,
@@ -1227,7 +1277,7 @@ async function main(): Promise<void> {
   const databaseId = extractDatabaseId(config.notionDatabaseUrl);
   const coursePrefix = getCoursePrefix(config.ebookUrl);
 
-  const notion = new Client({ auth: config.notionApiKey });
+  const notion = createNotionClient(config.notionApiKey);
 
   console.log(`[1/4] Validating Notion database schema: ${databaseId}`);
   const notionTarget = await ensureDatabaseSchema(notion, databaseId);

@@ -4,7 +4,7 @@ This CLI downloads ByteByteGo ebook chapters and archives them into a Notion dat
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 20+ (required by dependencies)
 - A Notion integration token
 - A Notion database with:
   - `Title` (type: `title`)
@@ -45,6 +45,8 @@ npx tsx src/index.ts --config ./config.json --dry-run
 ```bash
 npx tsx src/index.ts --config ./config.json
 ```
+
+  Notion API traffic is throttled to at most 3 requests per second (integration rate limit) using [`p-throttle`](https://github.com/sindresorhus/p-throttle).
 
   While writing, the CLI prints each in-flight chapter every 5 seconds as `done/total` blocks (e.g. `[07] Title: 5/20`). Chapters that finished as completed, skipped, or cancelled are omitted from these lines.
 
