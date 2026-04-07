@@ -34,3 +34,5 @@ Thumbs.db
 
 # App config
 config.json
+config.*.json
+config.example.json
