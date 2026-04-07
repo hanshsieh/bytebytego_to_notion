@@ -1,0 +1,17 @@
+{
+  "name": "ByteByteGo Archiver",
+  "image": "mcr.microsoft.com/devcontainers/typescript-node:1-22-bookworm",
+
+  "postCreateCommand": "npm install",
+
+  "remoteUser": "node",
+
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "typescript.tsdk": "node_modules/typescript/lib",
+        "typescript.enablePromptUseWorkspaceTsdk": true
+      }
+    }
+  }
+}

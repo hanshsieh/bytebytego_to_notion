@@ -46,6 +46,8 @@ npx tsx src/index.ts --config ./config.json --dry-run
 npx tsx src/index.ts --config ./config.json
 ```
 
+  While writing, the CLI prints each in-flight chapter every 5 seconds as `done/total` blocks (e.g. `[07] Title: 5/20`). Chapters that finished as completed, skipped, or cancelled are omitted from these lines.
+
 - Start from a specific chapter:
 
 ```bash

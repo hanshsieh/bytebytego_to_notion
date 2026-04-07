@@ -1,6 +1,6 @@
 import { Client } from "@notionhq/client";
 import * as cheerio from "cheerio";
-import type { Element } from "domhandler";
+import type { AnyNode, Element, Text as DomText } from "domhandler";
 import { readFile } from "node:fs/promises";
 import React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
@@ -35,13 +35,15 @@ type NotionTarget = {
   dataSourceId: string | null;
 };
 
+type NotionRichText = Array<Record<string, unknown>>;
+
 type InternalBlock =
   | { kind: "notion"; block: Record<string, unknown> }
   | {
       kind: "table";
       width: number;
       hasColumnHeader: boolean;
-      rows: string[][];
+      rows: NotionRichText[][];
     };
 
 type ChapterStatus =
@@ -54,6 +56,58 @@ type ChapterOutcome = {
   chapter: Chapter;
   chapterStatus: ChapterStatus;
 };
+
+type ActiveChapterProgress = {
+  chapterNum: number;
+  title: string;
+  done: number;
+  total: number;
+};
+
+const PROGRESS_TICK_MS = 5000;
+
+function createProgressReporter() {
+  const active = new Map<string, ActiveChapterProgress>();
+  let interval: ReturnType<typeof setInterval> | null = null;
+
+  const tick = (): void => {
+    if (active.size === 0) {
+      return;
+    }
+    const rows = [...active.values()].sort((a, b) => a.chapterNum - b.chapterNum);
+    for (const row of rows) {
+      const label = `[${String(row.chapterNum).padStart(2, "0")}] ${row.title}`;
+      console.log(`${label}: ${row.done}/${row.total}`);
+    }
+  };
+
+  return {
+    start(): void {
+      if (interval !== null) {
+        return;
+      }
+      interval = setInterval(tick, PROGRESS_TICK_MS);
+    },
+    stop(): void {
+      if (interval !== null) {
+        clearInterval(interval);
+        interval = null;
+      }
+    },
+    register(key: string, chapterNum: number, title: string, total: number): void {
+      active.set(key, { chapterNum, title, done: 0, total });
+    },
+    update(key: string, done: number): void {
+      const row = active.get(key);
+      if (row) {
+        row.done = done;
+      }
+    },
+    unregister(key: string): void {
+      active.delete(key);
+    },
+  };
+}
 
 let isCancelled = false;
 
@@ -417,6 +471,175 @@ function chunkText(
   return parts;
 }
 
+type InlineStyleState = { bold: boolean; italic: boolean };
+
+function mergeInlineStyle(state: InlineStyleState, tagName: string): InlineStyleState {
+  const t = tagName.toLowerCase();
+  return {
+    bold: state.bold || t === "strong" || t === "b",
+    italic: state.italic || t === "em" || t === "i",
+  };
+}
+
+function walkNodesToSegments(
+  nodes: AnyNode[],
+  state: InlineStyleState,
+  out: Array<{ content: string; bold: boolean; italic: boolean }>,
+): void {
+  for (const n of nodes) {
+    if (n.type === "text") {
+      const data = (n as DomText).data;
+      if (data) {
+        out.push({ content: data, bold: state.bold, italic: state.italic });
+      }
+      continue;
+    }
+    if (n.type !== "tag") {
+      continue;
+    }
+    const el = n as Element;
+    const tag = el.name.toLowerCase();
+    if (tag === "script" || tag === "style") {
+      continue;
+    }
+    if (tag === "br") {
+      out.push({ content: " ", bold: state.bold, italic: state.italic });
+      continue;
+    }
+    const next = mergeInlineStyle(state, tag);
+    if (el.childNodes?.length) {
+      walkNodesToSegments(el.childNodes as AnyNode[], next, out);
+    }
+  }
+}
+
+function mergeAdjacentSameStyle(
+  segments: Array<{ content: string; bold: boolean; italic: boolean }>,
+): Array<{ content: string; bold: boolean; italic: boolean }> {
+  if (segments.length === 0) {
+    return [];
+  }
+  const out: Array<{ content: string; bold: boolean; italic: boolean }> = [{ ...segments[0]! }];
+  for (let i = 1; i < segments.length; i++) {
+    const cur = segments[i]!;
+    const prev = out[out.length - 1]!;
+    if (prev.bold === cur.bold && prev.italic === cur.italic) {
+      prev.content += cur.content;
+    } else {
+      out.push({ ...cur });
+    }
+  }
+  return out;
+}
+
+type RichTextFromHtmlOptions = {
+  preserveWhitespace?: boolean;
+  maxTotalChars?: number;
+};
+
+function segmentsToNotionRichText(
+  segments: Array<{ content: string; bold: boolean; italic: boolean }>,
+  options: RichTextFromHtmlOptions = {},
+): NotionRichText {
+  const collapseWs = !options.preserveWhitespace;
+  let merged = mergeAdjacentSameStyle(segments);
+  if (collapseWs) {
+    merged = mergeAdjacentSameStyle(
+      merged.map((s) => ({
+        ...s,
+        content: s.content.replace(/\s+/g, " "),
+      })),
+    );
+  }
+  if (merged.length > 0) {
+    const first = merged[0]!;
+    const last = merged[merged.length - 1]!;
+    first.content = first.content.trimStart();
+    last.content = last.content.trimEnd();
+  }
+  merged = merged.filter((s) => s.content.length > 0);
+
+  const parts: Array<{ content: string; bold: boolean; italic: boolean }> = [];
+  for (const s of merged) {
+    const chunks = chunkText(s.content, 1800, {
+      preserveWhitespace: options.preserveWhitespace === true,
+    });
+    for (const content of chunks) {
+      parts.push({ content, bold: s.bold, italic: s.italic });
+    }
+  }
+
+  let capped = parts;
+  if (options.maxTotalChars != null) {
+    const max = options.maxTotalChars;
+    let total = 0;
+    const next: typeof parts = [];
+    for (const s of parts) {
+      if (total >= max) {
+        break;
+      }
+      const room = max - total;
+      if (s.content.length <= room) {
+        next.push(s);
+        total += s.content.length;
+      } else if (room > 1) {
+        next.push({ ...s, content: s.content.slice(0, room - 1) + "…" });
+        total = max;
+        break;
+      } else {
+        break;
+      }
+    }
+    capped = next;
+  }
+
+  if (capped.length === 0) {
+    return [{ type: "text", text: { content: " " } }];
+  }
+
+  return capped.map(({ content, bold, italic }) => {
+    const item: Record<string, unknown> = {
+      type: "text",
+      text: { content },
+    };
+    if (bold || italic) {
+      item.annotations = {
+        bold,
+        italic,
+        strikethrough: false,
+        underline: false,
+        code: false,
+        color: "default",
+      };
+    }
+    return item;
+  });
+}
+
+function notionRichTextPlainText(rich: NotionRichText): string {
+  return rich
+    .map((item) => String((item.text as { content?: string } | undefined)?.content ?? ""))
+    .join("");
+}
+
+function cheerioElementToRichText(
+  node: cheerio.Cheerio<Element>,
+  options: RichTextFromHtmlOptions = {},
+): NotionRichText {
+  const el = node.get(0);
+  if (!el || el.type !== "tag") {
+    return textToRichText(node.text(), options);
+  }
+  const segments: Array<{ content: string; bold: boolean; italic: boolean }> = [];
+  if (el.childNodes?.length) {
+    walkNodesToSegments(el.childNodes as AnyNode[], { bold: false, italic: false }, segments);
+  }
+  if (segments.length === 0) {
+    return textToRichText(node.text(), options);
+  }
+  return segmentsToNotionRichText(segments, options);
+}
+
 function textToRichText(
   value: string,
   options: { preserveWhitespace?: boolean } = {},
@@ -431,8 +654,7 @@ function textToRichText(
   }));
 }
 
-function paragraph(text: string): InternalBlock | null {
-  const richText = textToRichText(text);
+function paragraphFromRichText(richText: NotionRichText): InternalBlock | null {
   if (!richText.length) {
     return null;
   }
@@ -445,8 +667,11 @@ function paragraph(text: string): InternalBlock | null {
   };
 }
 
-function heading(level: 1 | 2 | 3, text: string): InternalBlock {
-  const richText = textToRichText(text);
+function paragraph(text: string): InternalBlock | null {
+  return paragraphFromRichText(textToRichText(text));
+}
+
+function headingFromRichText(level: 1 | 2 | 3, richText: NotionRichText): InternalBlock {
   if (level === 1) {
     return {
       kind: "notion",
@@ -545,6 +770,13 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
     }
   };
 
+  const pushParagraphFromElement = (el: cheerio.Cheerio<Element>): void => {
+    const block = paragraphFromRichText(cheerioElementToRichText(el));
+    if (block) {
+      blocks.push(block);
+    }
+  };
+
   root.find("script, style, nav, footer, aside").remove();
 
   root.find("h1, h2, h3, pre, img, table, blockquote, hr, p, ul, ol").each((_, el) => {
@@ -556,26 +788,29 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
     }
 
     if (tag === "h1" || tag === "h2" || tag === "h3") {
-      const txt = node.text().trim();
-      if (txt) {
-        blocks.push(heading(tag === "h1" ? 1 : tag === "h2" ? 2 : 3, txt));
+      const level = tag === "h1" ? 1 : tag === "h2" ? 2 : 3;
+      const rich = cheerioElementToRichText(node);
+      const merged = notionRichTextPlainText(rich).trim();
+      if (merged) {
+        blocks.push(headingFromRichText(level, rich));
       }
       return;
     }
 
     if (tag === "p") {
-      pushParagraph(node.text());
+      pushParagraphFromElement(node);
       return;
     }
 
     if (tag === "blockquote") {
-      const txt = trimText(node.text());
-      if (txt) {
+      const rich = cheerioElementToRichText(node, { maxTotalChars: 2000 });
+      const merged = notionRichTextPlainText(rich).trim();
+      if (merged) {
         blocks.push({
           kind: "notion",
           block: {
             type: "quote",
-            quote: { rich_text: textToRichText(txt) },
+            quote: { rich_text: rich },
           },
         });
       }
@@ -616,8 +851,10 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
 
     if (tag === "ul" || tag === "ol") {
       node.children("li").each((__, li) => {
-        const txt = trimText($(li).text());
-        if (!txt) {
+        const liNode = $(li);
+        const rich = cheerioElementToRichText(liNode, { maxTotalChars: 2000 });
+        const merged = notionRichTextPlainText(rich).trim();
+        if (!merged) {
           return;
         }
         blocks.push({
@@ -625,11 +862,11 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
           block: tag === "ul"
             ? {
                 type: "bulleted_list_item",
-                bulleted_list_item: { rich_text: textToRichText(txt) },
+                bulleted_list_item: { rich_text: rich },
               }
             : {
                 type: "numbered_list_item",
-                numbered_list_item: { rich_text: textToRichText(txt) },
+                numbered_list_item: { rich_text: rich },
               },
         });
       });
@@ -637,13 +874,15 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
     }
 
     if (tag === "table") {
-      const rows: string[][] = [];
+      const rows: NotionRichText[][] = [];
       node.find("tr").each((__, tr) => {
-        const row: string[] = [];
+        const row: NotionRichText[] = [];
         $(tr)
           .find("th, td")
           .each((___, cell) => {
-            row.push(trimText($(cell).text()) || " ");
+            const cellRich = cheerioElementToRichText($(cell), { maxTotalChars: 2000 });
+            const cellPlain = notionRichTextPlainText(cellRich).trim();
+            row.push(cellPlain ? cellRich : textToRichText(" "));
           });
         if (row.length) {
           rows.push(row);
@@ -658,7 +897,7 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
           rows: rows.map((row) => {
             const padded = [...row];
             while (padded.length < width) {
-              padded.push(" ");
+              padded.push(textToRichText(" "));
             }
             return padded;
           }),
@@ -675,11 +914,11 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
   return blocks;
 }
 
-function toTableRow(cells: string[]): Record<string, unknown> {
+function toTableRow(cells: NotionRichText[]): Record<string, unknown> {
   return {
     type: "table_row",
     table_row: {
-      cells: cells.map((cell) => textToRichText(cell)),
+      cells: cells.map((cell) => (cell.length ? cell : textToRichText(" "))),
     },
   };
 }
@@ -822,7 +1061,9 @@ async function appendBlocks(
   notion: Client,
   parentId: string,
   blocks: InternalBlock[],
+  onBlockProgress?: (completed: number, total: number) => void,
 ): Promise<void> {
+  const total = blocks.length;
   for (const [index, block] of blocks.entries()) {
     if (isCancelled) {
       throw new Error("Cancelled");
@@ -831,12 +1072,14 @@ async function appendBlocks(
     if (block.kind === "notion") {
       const children = [block.block].filter(Boolean);
       if (children.length === 0) {
+        onBlockProgress?.(index + 1, total);
         continue;
       }
       await notion.blocks.children.append({
         block_id: parentId,
         children: children as any,
       });
+      onBlockProgress?.(index + 1, total);
       continue;
     }
 
@@ -853,7 +1096,7 @@ async function appendBlocks(
             has_row_header: false,
             children: (firstRow
               ? [firstRow]
-              : [toTableRow(new Array(block.width).fill(" "))]) as any,
+              : [toTableRow(Array.from({ length: block.width }, () => textToRichText(" ")))]) as any,
           },
         },
       ],
@@ -877,6 +1120,7 @@ async function appendBlocks(
         children: chunk as any,
       });
     }
+    onBlockProgress?.(index + 1, total);
   }
 }
 
@@ -887,6 +1131,7 @@ async function processChapter(
   existingChapterNumbers: Set<number>,
   config: AppConfig,
   dryRun: boolean,
+  progressReporter: ReturnType<typeof createProgressReporter> | null,
 ): Promise<ChapterOutcome> {
   const tag = `[${String(fallback.chapter).padStart(2, "0")}] ${fallback.title}`;
 
@@ -949,10 +1194,17 @@ async function processChapter(
   // Mark as in-progress before awaiting to prevent duplicate writes from concurrent chapters
   existingChapterNumbers.add(chapter.chapter);
 
+  const progressKey = fallback.url;
+
   try {
+    if (progressReporter) {
+      progressReporter.register(progressKey, chapter.chapter, chapter.title, blocks.length);
+    }
     console.log(`${tag}: creating Notion page...`);
     const page = await createChapterPage(notion, target, chapter);
-    await appendBlocks(notion, page.id, blocks);
+    await appendBlocks(notion, page.id, blocks, (done, total) => {
+      progressReporter?.update(progressKey, done);
+    });
     console.log(`${tag}: done (${blocks.length} blocks)`);
     return { chapter, chapterStatus: { status: "completed" } };
   } catch (err) {
@@ -964,6 +1216,8 @@ async function processChapter(
       chapter,
       chapterStatus: { status: "error", reason: err instanceof Error ? err.message : String(err) },
     };
+  } finally {
+    progressReporter?.unregister(progressKey);
   }
 }
 
@@ -1018,11 +1272,27 @@ async function main(): Promise<void> {
     `[4/4] Processing ${chapterLinksToProcess.length} chapters in parallel${args.dryRun ? " (dry-run)" : ""}...`,
   );
 
-  const outcomes = await Promise.all(
-    chapterLinksToProcess.map((fallback) =>
-      processChapter(notion, notionTarget, fallback, existingChapterNumbers, config, args.dryRun),
-    ),
-  );
+  const progressReporter = args.dryRun ? null : createProgressReporter();
+  progressReporter?.start();
+
+  let outcomes: ChapterOutcome[];
+  try {
+    outcomes = await Promise.all(
+      chapterLinksToProcess.map((fallback) =>
+        processChapter(
+          notion,
+          notionTarget,
+          fallback,
+          existingChapterNumbers,
+          config,
+          args.dryRun,
+          progressReporter,
+        ),
+      ),
+    );
+  } finally {
+    progressReporter?.stop();
+  }
 
   console.log("\n=== Results ===");
   for (const { chapter, chapterStatus } of outcomes) {
