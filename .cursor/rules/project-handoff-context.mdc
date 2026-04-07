@@ -1,0 +1,37 @@
+---
+description: Persistent context for ByteByteGo to Notion archiver sessions
+alwaysApply: true
+---
+
+# ByteByteGo Archiver Session Context
+
+This project is a TypeScript CLI that imports ByteByteGo course chapters into a Notion database.
+
+- Entry point: `src/index.ts`
+- Config file: `config.json` (same keys as `config.example.json`)
+- Run dry-run: `npx tsx src/index.ts --config ./config.json --dry-run`
+- Run import: `npx tsx src/index.ts --config ./config.json`
+- Resume from chapter: `--start-chapter <number>`
+
+## Required Notion Schema
+
+The target Notion database (or its data source) must include:
+- `Title` as `title`
+- `Chapter` as `number`
+
+If schema does not match, fail fast with a clear error.
+
+## Current Behavior to Preserve
+
+- Never delete old Notion pages.
+- If a page with the same `Chapter` number already exists, skip it and log the skip.
+- `--dry-run` must validate and parse but never write to Notion.
+- Code blocks must preserve original multiline formatting in Notion code blocks.
+- Keep CLI and error messages in English.
+
+## Implementation Guardrails
+
+- Do not use browser automation inside the CLI.
+- Use `@notionhq/client` for Notion operations.
+- Keep `src/index.ts` buildable with `npm run build` and lint-clean after edits.
+- Update `README.md` whenever CLI flags or behavior change.
