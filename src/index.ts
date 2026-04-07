@@ -44,6 +44,19 @@ type InternalBlock =
       rows: string[][];
     };
 
+type ChapterStatus =
+  | { status: "completed" }
+  | { status: "skipped" }
+  | { status: "cancelled" }
+  | { status: "error"; reason: string };
+
+type ChapterOutcome = {
+  chapter: Chapter;
+  chapterStatus: ChapterStatus;
+};
+
+let isCancelled = false;
+
 function parseArgs(argv: string[]): Args {
   let configPath = "./config.json";
   let dryRun = false;
@@ -809,61 +822,42 @@ async function appendBlocks(
   notion: Client,
   parentId: string,
   blocks: InternalBlock[],
-  onBlockProcessed?: (blockNumber: number, totalBlocks: number) => void,
 ): Promise<void> {
   for (const [index, block] of blocks.entries()) {
-    const blockNumber = index + 1;
     if (block.kind === "notion") {
       const children = [block.block].filter(Boolean);
       if (children.length === 0) {
-        onBlockProcessed?.(blockNumber, blocks.length);
         continue;
       }
-      try {
-        await notion.blocks.children.append({
-          block_id: parentId,
-          children: children as any,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`Skipping unwritable block (index=${index}): ${message}`);
-      }
-      onBlockProcessed?.(blockNumber, blocks.length);
+      await notion.blocks.children.append({
+        block_id: parentId,
+        children: children as any,
+      });
       continue;
     }
 
     const [firstRow, ...restRows] = block.rows.map((row) => toTableRow(row));
 
-    let tableId: string | undefined;
-    try {
-      const tableRes = await notion.blocks.children.append({
-        block_id: parentId,
-        children: [
-          {
-            type: "table",
-            table: {
-              table_width: block.width,
-              has_column_header: block.hasColumnHeader,
-              has_row_header: false,
-              children: (firstRow
-                ? [firstRow]
-                : [toTableRow(new Array(block.width).fill(" "))]) as any,
-            },
+    const tableRes = await notion.blocks.children.append({
+      block_id: parentId,
+      children: [
+        {
+          type: "table",
+          table: {
+            table_width: block.width,
+            has_column_header: block.hasColumnHeader,
+            has_row_header: false,
+            children: (firstRow
+              ? [firstRow]
+              : [toTableRow(new Array(block.width).fill(" "))]) as any,
           },
-        ],
-      });
-      tableId = tableRes.results[0]?.id;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.warn(`Skipping table block that could not be created (index=${index}): ${message}`);
-      onBlockProcessed?.(blockNumber, blocks.length);
-      continue;
-    }
+        },
+      ],
+    });
 
+    const tableId = tableRes.results[0]?.id;
     if (!tableId) {
-      console.warn(`Skipping table block (index=${index}), reason: missing table id`);
-      onBlockProcessed?.(blockNumber, blocks.length);
-      continue;
+      throw new Error(`Failed to obtain table block id (index=${index})`);
     }
 
     for (let i = 0; i < restRows.length; i += 90) {
@@ -871,17 +865,95 @@ async function appendBlocks(
       if (chunk.length === 0) {
         continue;
       }
-      try {
-        await notion.blocks.children.append({
-          block_id: tableId,
-          children: chunk as any,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.warn(`Skipping table row chunk (index=${index}, chunk=${i}): ${message}`);
-      }
+      await notion.blocks.children.append({
+        block_id: tableId,
+        children: chunk as any,
+      });
     }
-    onBlockProcessed?.(blockNumber, blocks.length);
+  }
+}
+
+async function processChapter(
+  notion: Client,
+  target: NotionTarget,
+  fallback: Chapter,
+  existingChapterNumbers: Set<number>,
+  config: AppConfig,
+  dryRun: boolean,
+): Promise<ChapterOutcome> {
+  const tag = `[${String(fallback.chapter).padStart(2, "0")}] ${fallback.title}`;
+
+  if (isCancelled) {
+    return { chapter: fallback, chapterStatus: { status: "cancelled" } };
+  }
+
+  if (fallback.isFree === false) {
+    return {
+      chapter: fallback,
+      chapterStatus: { status: "error", reason: "Non-free chapter, cannot access without subscription" },
+    };
+  }
+
+  let html: string;
+  try {
+    html = await fetchHtml(fallback.url, config.cookie);
+  } catch (err) {
+    return {
+      chapter: fallback,
+      chapterStatus: { status: "error", reason: err instanceof Error ? err.message : String(err) },
+    };
+  }
+
+  if (isCancelled) {
+    return { chapter: fallback, chapterStatus: { status: "cancelled" } };
+  }
+
+  if (isLoginFallbackPage(html)) {
+    return {
+      chapter: fallback,
+      chapterStatus: { status: "error", reason: "Redirected to login page. Please refresh cookie." },
+    };
+  }
+
+  const chapter = parseChapterMeta(html, fallback);
+  const rendered = renderChapterContentFromNextData(html);
+  const blocks = htmlToBlocks(rendered ?? html, fallback.url);
+
+  if (!hasMeaningfulBlocks(blocks)) {
+    return {
+      chapter,
+      chapterStatus: { status: "error", reason: "No meaningful content blocks found" },
+    };
+  }
+
+  if (existingChapterNumbers.has(chapter.chapter)) {
+    return { chapter, chapterStatus: { status: "skipped" } };
+  }
+
+  if (dryRun) {
+    console.log(`${tag}: parsed ${blocks.length} blocks (dry-run)`);
+    return { chapter, chapterStatus: { status: "completed" } };
+  }
+
+  if (isCancelled) {
+    return { chapter, chapterStatus: { status: "cancelled" } };
+  }
+
+  // Mark as in-progress before awaiting to prevent duplicate writes from concurrent chapters
+  existingChapterNumbers.add(chapter.chapter);
+
+  try {
+    console.log(`${tag}: creating Notion page...`);
+    const page = await createChapterPage(notion, target, chapter);
+    await appendBlocks(notion, page.id, blocks);
+    console.log(`${tag}: done (${blocks.length} blocks)`);
+    return { chapter, chapterStatus: { status: "completed" } };
+  } catch (err) {
+    existingChapterNumbers.delete(chapter.chapter);
+    return {
+      chapter,
+      chapterStatus: { status: "error", reason: err instanceof Error ? err.message : String(err) },
+    };
   }
 }
 
@@ -913,59 +985,52 @@ async function main(): Promise<void> {
     `Found ${chapterLinks.length} chapter links. Processing chapters ${args.startChapter}..${endLabel} (inclusive), total ${chapterLinksToProcess.length}.`,
   );
 
-  console.log(`[3/4] Downloading and parsing chapter content`);
-  const chapterData: Array<{ chapter: Chapter; blocks: InternalBlock[] }> = [];
-  for (const fallback of chapterLinksToProcess) {
-    if (fallback.isFree === false) {
-      throw new Error(
-        `Encountered non-free chapter [${fallback.chapter}] ${fallback.title} (${fallback.url}). Stopping as requested.`,
-      );
-    }
-
-    const html = await fetchHtml(fallback.url, config.cookie);
-    if (isLoginFallbackPage(html)) {
-      throw new Error(
-        `Failed to access free chapter [${fallback.chapter}] ${fallback.title} (${fallback.url}): redirected to login. Please refresh cookie.`,
-      );
-    }
-
-    const chapter = parseChapterMeta(html, fallback);
-    const rendered = renderChapterContentFromNextData(html);
-    const blocks = htmlToBlocks(rendered ?? html, fallback.url);
-    if (!hasMeaningfulBlocks(blocks)) {
-      console.warn(
-        `Skipping chapter with no meaningful content blocks: [${chapter.chapter}] ${chapter.title} (${chapter.url})`,
-      );
-      continue;
-    }
-    chapterData.push({ chapter, blocks });
-    console.log(
-      `- [${String(chapter.chapter).padStart(2, "0")}] ${chapter.title} | blocks: ${blocks.length}`,
-    );
-  }
-
+  console.log(`[3/4] Fetching existing chapters from Notion`);
+  const existingChapterNumbers = args.dryRun
+    ? new Set<number>()
+    : await listExistingChapterNumbers(notion, notionTarget);
   if (args.dryRun) {
-    console.log("[4/4] Dry-run mode enabled. No writes will be made to Notion.");
-    return;
+    console.log("Dry-run mode: skipping fetch of existing chapters.");
   }
 
-  console.log("[4/4] Writing pages to Notion");
-  const existingChapterNumbers = await listExistingChapterNumbers(notion, notionTarget);
-  for (const { chapter, blocks } of chapterData) {
-    if (existingChapterNumbers.has(chapter.chapter)) {
-      console.log(`Skipping existing chapter: [${chapter.chapter}] ${chapter.title}`);
-      continue;
+  process.on("SIGINT", () => {
+    if (!isCancelled) {
+      isCancelled = true;
+      process.stdout.write("\n");
+      console.log("Cancellation requested. Waiting for in-progress operations to settle...");
+      console.log("Press Ctrl+C again to force exit.");
+    } else {
+      process.exit(1);
     }
+  });
 
-    console.log(`Importing chapter: [${chapter.chapter}] ${chapter.title}`);
-    const page = await createChapterPage(notion, notionTarget, chapter);
-    process.stdout.write("  ");
-    await appendBlocks(notion, page.id, blocks, (blockNumber) => {
-      process.stdout.write(`${blockNumber}...`);
-    });
-    process.stdout.write("\n");
-    existingChapterNumbers.add(chapter.chapter);
-    console.log(`Imported chapter: [${chapter.chapter}] ${chapter.title}`);
+  console.log(
+    `[4/4] Processing ${chapterLinksToProcess.length} chapters in parallel${args.dryRun ? " (dry-run)" : ""}...`,
+  );
+
+  const outcomes = await Promise.all(
+    chapterLinksToProcess.map((fallback) =>
+      processChapter(notion, notionTarget, fallback, existingChapterNumbers, config, args.dryRun),
+    ),
+  );
+
+  console.log("\n=== Results ===");
+  for (const { chapter, chapterStatus } of outcomes) {
+    const label = `[${String(chapter.chapter).padStart(2, "0")}] ${chapter.title}`;
+    switch (chapterStatus.status) {
+      case "completed":
+        console.log(`${label}: Completed`);
+        break;
+      case "skipped":
+        console.log(`${label}: Skipped`);
+        break;
+      case "cancelled":
+        console.log(`${label}: Cancelled`);
+        break;
+      case "error":
+        console.log(`${label}: Error (Reason: ${chapterStatus.reason})`);
+        break;
+    }
   }
 }
 
