@@ -1,5 +1,6 @@
 import { Client } from "@notionhq/client";
 import * as cheerio from "cheerio";
+import type { Element } from "domhandler";
 import { readFile } from "node:fs/promises";
 import React from "react";
 import * as jsxRuntime from "react/jsx-runtime";
@@ -497,6 +498,22 @@ function parseLanguage(classValue: string): string {
   return m[1].toLowerCase();
 }
 
+/**
+ * Elements matched by root.find(...) can nest (e.g. p inside li). Parent handlers
+ * already emit one block with the full text, so skip inner p/headings to avoid duplicates.
+ */
+function isNestedBlockAlreadyCoveredByParent(
+  node: cheerio.Cheerio<Element>,
+  tag: string,
+): boolean {
+  if (tag !== "p" && tag !== "h1" && tag !== "h2" && tag !== "h3") {
+    return false;
+  }
+  return (
+    node.closest("ul, ol, blockquote, table, pre").length > 0
+  );
+}
+
 function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
   const $ = cheerio.load(html);
   const main =
@@ -520,6 +537,10 @@ function htmlToBlocks(html: string, baseUrl: string): InternalBlock[] {
   root.find("h1, h2, h3, pre, img, table, blockquote, hr, p, ul, ol").each((_, el) => {
     const node = $(el);
     const tag = (el.tagName || "").toLowerCase();
+
+    if (isNestedBlockAlreadyCoveredByParent(node, tag)) {
+      return;
+    }
 
     if (tag === "h1" || tag === "h2" || tag === "h3") {
       const txt = node.text().trim();
