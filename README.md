@@ -64,7 +64,8 @@ npm run start -- --config ./config.json
 ```
 
   Notion API traffic is throttled to at most 3 requests per second (integration rate limit).  
-  To abort the process, press `Ctrl + C` and wait a few seconds for graceful shutdown.
+  To abort the process, press `Ctrl + C` and wait a few seconds for graceful shutdown.  
+  If a chapter already exists in the database (by the `Chapter` column), it will be skipped.
 
 - Start from a specific chapter:
 
