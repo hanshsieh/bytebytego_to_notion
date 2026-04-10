@@ -5,7 +5,8 @@ import * as jsxRuntime from "react/jsx-runtime";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Chapter, InternalBlock, NotionRichText } from "../types.js";
 
-type InlineSegment = {
+type InlineTextSegment = {
+  kind: "text";
   content: string;
   bold: boolean;
   italic: boolean;
@@ -14,7 +15,21 @@ type InlineSegment = {
   code: boolean;
 };
 
-type InlineStyleState = Omit<InlineSegment, "content">;
+type InlineEquationSegment = {
+  kind: "equation";
+  expression: string;
+};
+
+type InlineSegment = InlineTextSegment | InlineEquationSegment;
+
+type InlineStyleState = {
+  kind: "text";
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strikethrough: boolean;
+  code: boolean;
+};
 
 type RichTextFromHtmlOptions = {
   preserveWhitespace?: boolean;
@@ -22,6 +37,7 @@ type RichTextFromHtmlOptions = {
 };
 
 const INITIAL_INLINE_STYLE: InlineStyleState = {
+  kind: "text",
   bold: false,
   italic: false,
   underline: false,
@@ -426,13 +442,18 @@ export class ChapterContentService {
     return parts;
   }
 
-  private segmentFromState(state: InlineStyleState, content: string): InlineSegment {
+  private segmentFromState(state: InlineStyleState, content: string): InlineTextSegment {
     return { content, ...state };
+  }
+
+  private equationSegment(expression: string): InlineEquationSegment {
+    return { kind: "equation", expression };
   }
 
   private mergeInlineStyle(state: InlineStyleState, tagName: string): InlineStyleState {
     const t = tagName.toLowerCase();
     return {
+      kind: "text",
       bold: state.bold || t === "strong" || t === "b",
       italic: state.italic || t === "em" || t === "i",
       underline: state.underline || t === "u" || t === "ins",
@@ -465,7 +486,15 @@ export class ChapterContentService {
       }
       const el = n as Element;
       const tag = el.name.toLowerCase();
+      const latexExpression = this.extractLatexExpression(el);
+      if (latexExpression) {
+        out.push(this.equationSegment(latexExpression));
+        continue;
+      }
       if (tag === "script" || tag === "style") {
+        continue;
+      }
+      if (tag === "annotation") {
         continue;
       }
       if (tag === "br") {
@@ -487,7 +516,7 @@ export class ChapterContentService {
     for (let i = 1; i < segments.length; i += 1) {
       const cur = segments[i]!;
       const prev = out[out.length - 1]!;
-      if (this.sameInlineStyle(prev, cur)) {
+      if (prev.kind === "text" && cur.kind === "text" && this.sameInlineStyle(prev, cur)) {
         prev.content += cur.content;
       } else {
         out.push({ ...cur });
@@ -501,26 +530,32 @@ export class ChapterContentService {
     let merged = this.mergeAdjacentSameStyle(segments);
     if (collapseWs) {
       merged = this.mergeAdjacentSameStyle(
-        merged.map((s) => ({
-          ...s,
-          content: s.code ? s.content : s.content.replace(/\s+/g, " "),
-        })),
+        merged.map((s) => {
+          if (s.kind !== "text" || s.code) {
+            return s;
+          }
+          return { ...s, content: s.content.replace(/\s+/g, " ") };
+        }),
       );
     }
     if (merged.length > 0) {
-      const first = merged[0]!;
-      const last = merged[merged.length - 1]!;
-      if (!first.code) {
+      const first = merged.find((s) => s.kind === "text");
+      const last = [...merged].reverse().find((s) => s.kind === "text");
+      if (first && !first.code) {
         first.content = first.content.trimStart();
       }
-      if (!last.code) {
+      if (last && !last.code) {
         last.content = last.content.trimEnd();
       }
     }
-    merged = merged.filter((s) => s.content.length > 0);
+    merged = merged.filter((s) => (s.kind === "equation" ? s.expression.length > 0 : s.content.length > 0));
 
-    const parts: InlineSegment[] = [];
+    const parts: Array<InlineSegment | InlineEquationSegment> = [];
     for (const s of merged) {
+      if (s.kind === "equation") {
+        parts.push(s);
+        continue;
+      }
       const chunks = this.chunkText(s.content, 1800, {
         preserveWhitespace: options.preserveWhitespace === true || s.code,
       });
@@ -533,16 +568,17 @@ export class ChapterContentService {
     if (options.maxTotalChars != null) {
       const max = options.maxTotalChars;
       let total = 0;
-      const next: InlineSegment[] = [];
+      const next: Array<InlineSegment | InlineEquationSegment> = [];
       for (const s of parts) {
         if (total >= max) {
           break;
         }
         const room = max - total;
-        if (s.content.length <= room) {
+        const segmentLength = s.kind === "equation" ? s.expression.length : s.content.length;
+        if (segmentLength <= room) {
           next.push(s);
-          total += s.content.length;
-        } else if (room > 1) {
+          total += segmentLength;
+        } else if (s.kind === "text" && room > 1) {
           next.push({ ...s, content: s.content.slice(0, room - 1) + "…" });
           total = max;
           break;
@@ -557,13 +593,65 @@ export class ChapterContentService {
       return [{ type: "text", text: { content: " " } }];
     }
 
-    return capped.map(({ content, bold, italic, underline, strikethrough, code }) => {
+    return capped.map((segment) => {
+      if (segment.kind === "equation") {
+        return { type: "equation", equation: { expression: segment.expression } };
+      }
+      const { content, bold, italic, underline, strikethrough, code } = segment;
       const item: Record<string, unknown> = { type: "text", text: { content } };
       if (bold || italic || underline || strikethrough || code) {
         item.annotations = { bold, italic, strikethrough, underline, code, color: "default" };
       }
       return item;
     });
+  }
+
+  private extractLatexExpression(el: Element): string | null {
+    const classValue = String(el.attribs?.class ?? "");
+    if (!/\bkatex\b/i.test(classValue)) {
+      return null;
+    }
+    return this.findLatexExpressionInNodes(el.childNodes as AnyNode[]);
+  }
+
+  private findLatexExpressionInNodes(nodes: AnyNode[]): string | null {
+    for (const node of nodes) {
+      if (node.type !== "tag") {
+        continue;
+      }
+      const element = node as Element;
+      const tagName = element.name.toLowerCase();
+      if (tagName === "annotation") {
+        const encoding = String(element.attribs?.encoding ?? "").toLowerCase();
+        if (encoding === "application/x-tex") {
+          const expression = this.collectTextFromNodes(element.childNodes as AnyNode[]).trim();
+          if (expression) {
+            return expression;
+          }
+        }
+      }
+      if (element.childNodes?.length) {
+        const nested = this.findLatexExpressionInNodes(element.childNodes as AnyNode[]);
+        if (nested) {
+          return nested;
+        }
+      }
+    }
+    return null;
+  }
+
+  private collectTextFromNodes(nodes: AnyNode[]): string {
+    let text = "";
+    for (const node of nodes) {
+      if (node.type === "text") {
+        text += (node as DomText).data ?? "";
+        continue;
+      }
+      if (node.type === "tag") {
+        text += this.collectTextFromNodes(((node as Element).childNodes as AnyNode[]) ?? []);
+      }
+    }
+    return text;
   }
 
   private notionRichTextPlainText(rich: NotionRichText): string {
