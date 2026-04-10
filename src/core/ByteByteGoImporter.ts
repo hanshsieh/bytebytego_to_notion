@@ -152,13 +152,51 @@ export class ByteByteGoImporter {
       throw new Error("Failed to read properties from Notion database/data source");
     }
 
-    const titleProp = props.Title;
-    if (!titleProp || titleProp.type !== "title") {
-      throw new Error("Notion database is missing `Title` or it is not type `title`");
+    const titleEntries = Object.entries(props).filter(([, prop]) => prop.type === "title");
+    if (titleEntries.length === 0) {
+      throw new Error("Notion database is missing a title property");
     }
+    const [currentTitleName] = titleEntries[0];
+    if (currentTitleName !== "Title") {
+      if (props.Title && props.Title.type !== "title") {
+        throw new Error("Cannot rename title property to `Title` because `Title` already exists with non-title type");
+      }
+      const updatePayload = {
+        properties: {
+          [currentTitleName]: {
+            name: "Title",
+          },
+        },
+      };
+      if (dataSourceId) {
+        await notion.dataSources.update({ data_source_id: dataSourceId, ...updatePayload });
+      } else {
+        await notion.databases.update({ database_id: databaseId, ...updatePayload });
+      }
+      props = {
+        ...props,
+        Title: { type: "title" },
+      };
+      delete props[currentTitleName];
+    }
+
     const chapterProp = props.Chapter;
-    if (!chapterProp || chapterProp.type !== "number") {
-      throw new Error("Notion database is missing `Chapter` or it is not type `number`");
+    if (chapterProp && chapterProp.type !== "number") {
+      throw new Error("Notion database has `Chapter` but it is not type `number`");
+    }
+    if (!chapterProp) {
+      const updatePayload = {
+        properties: {
+          Chapter: {
+            number: {},
+          },
+        },
+      };
+      if (dataSourceId) {
+        await notion.dataSources.update({ data_source_id: dataSourceId, ...updatePayload });
+      } else {
+        await notion.databases.update({ database_id: databaseId, ...updatePayload });
+      }
     }
 
     return { databaseId, dataSourceId };

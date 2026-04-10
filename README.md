@@ -26,9 +26,10 @@ cp config.example.json config.json
 3. Fill `config.json`:
 
 - `notionDatabaseUrl`
-  It should be a link to a Notion database with columns:
-  - `Title` (type: `title`)
-  - `Chapter` (type: `number`)
+  It should be a link to a Notion database. On startup, the CLI validates and normalizes schema:
+  - If the title property exists but is not named `Title`, it is renamed to `Title`.
+  - If `Chapter` exists but is not type `number`, the CLI fails fast with an error.
+  - If `Chapter` is missing, it is created as type `number`.
 - `ebookUrl`
   ByteByteGo ebook URL, such as `https://bytebytego.com/courses/system-design-interview`
 - `notionApiKey`

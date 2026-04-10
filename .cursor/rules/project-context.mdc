@@ -15,11 +15,10 @@ This project is a TypeScript CLI that imports ByteByteGo course chapters into a 
 
 ## Required Notion Schema
 
-The target Notion database (or its data source) must include:
-- `Title` as `title`
-- `Chapter` as `number`
-
-If schema does not match, fail fast with a clear error.
+The target Notion database (or its data source) is validated/normalized at startup:
+- If the title property is not named `Title`, rename it to `Title`.
+- If `Chapter` exists but is not `number`, fail fast with a clear error.
+- If `Chapter` is missing, create `Chapter` as `number`.
 
 ## Current Behavior to Preserve
 
