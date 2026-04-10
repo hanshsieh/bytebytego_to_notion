@@ -19,6 +19,10 @@ The target Notion database (or its data source) is validated/normalized at start
 - If the title property is not named `Title`, rename it to `Title`.
 - If `Chapter` exists but is not `number`, fail fast with a clear error.
 - If `Chapter` is missing, create `Chapter` as `number`.
+- `Chapter Group` is optional.
+- If `Chapter Group` exists, it must be `select`; otherwise fail fast with a clear error.
+- If any chapter has group metadata but `Chapter Group` does not exist in Notion, create `Chapter Group` as `select` before import.
+- In `--dry-run`, do not write schema changes; fail with a clear error instead.
 
 ## Current Behavior to Preserve
 

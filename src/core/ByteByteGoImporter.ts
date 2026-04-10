@@ -16,7 +16,7 @@ export class ByteByteGoImporter {
     const notion = this.createNotionClient(config.notionApiKey);
 
     console.log(`[1/4] Validating Notion database schema: ${databaseId}`);
-    const notionTarget = await this.ensureDatabaseSchema(notion, databaseId);
+    let notionTarget = await this.ensureDatabaseSchema(notion, databaseId);
     console.log("Schema validation passed.");
 
     console.log(`[2/4] Fetching course entry page: ${config.ebookUrl}`);
@@ -33,6 +33,18 @@ export class ByteByteGoImporter {
     console.log(
       `Found ${chapterLinks.length} chapter links. Processing chapters ${args.startChapter}..${endLabel} (inclusive), total ${chapterLinksToProcess.length}.`,
     );
+
+    const hasChapterGroupInCourse = chapterLinksToProcess.some((item) => typeof item.chapterGroup === "string");
+    if (hasChapterGroupInCourse && !notionTarget.hasChapterGroupProperty) {
+      if (args.dryRun) {
+        throw new Error(
+          "Detected chapter group metadata, but Notion database is missing `Chapter Group`. Dry-run mode does not write schema changes.",
+        );
+      }
+      console.log("Detected chapter group metadata. Creating `Chapter Group` select property in Notion database...");
+      notionTarget = await this.ensureChapterGroupProperty(notion, notionTarget);
+      console.log("Created `Chapter Group` select property.");
+    }
 
     console.log("[3/4] Fetching existing chapters from Notion");
     const existingChapterNumbers = args.dryRun ? new Set<number>() : await this.listExistingChapterNumbers(notion, notionTarget);
@@ -199,7 +211,32 @@ export class ByteByteGoImporter {
       }
     }
 
-    return { databaseId, dataSourceId };
+    const chapterGroupProp = props["Chapter Group"];
+    if (chapterGroupProp && chapterGroupProp.type !== "select") {
+      throw new Error("Notion database has `Chapter Group` but it is not type `select`");
+    }
+
+    return {
+      databaseId,
+      dataSourceId,
+      hasChapterGroupProperty: Boolean(chapterGroupProp),
+    };
+  }
+
+  private async ensureChapterGroupProperty(notion: Client, target: NotionTarget): Promise<NotionTarget> {
+    const updatePayload = {
+      properties: {
+        "Chapter Group": {
+          select: {},
+        },
+      },
+    };
+    if (target.dataSourceId) {
+      await notion.dataSources.update({ data_source_id: target.dataSourceId, ...updatePayload });
+    } else {
+      await notion.databases.update({ database_id: target.databaseId, ...updatePayload });
+    }
+    return { ...target, hasChapterGroupProperty: true };
   }
 
   private async listExistingChapterNumbers(notion: Client, target: NotionTarget): Promise<Set<number>> {
@@ -232,21 +269,30 @@ export class ByteByteGoImporter {
   }
 
   private async createChapterPage(notion: Client, target: NotionTarget, chapter: Chapter): Promise<{ id: string }> {
+    const properties: Record<string, unknown> = {
+      Title: {
+        title: [
+          {
+            type: "text",
+            text: { content: this.contentService.trimText(chapter.title, 200) },
+          },
+        ],
+      },
+      Chapter: {
+        number: chapter.chapter,
+      },
+    };
+    if (chapter.chapterGroup) {
+      properties["Chapter Group"] = {
+        select: {
+          name: this.contentService.trimText(chapter.chapterGroup, 100),
+        },
+      };
+    }
+
     return notion.pages.create({
       parent: target.dataSourceId ? { data_source_id: target.dataSourceId } : { database_id: target.databaseId },
-      properties: {
-        Title: {
-          title: [
-            {
-              type: "text",
-              text: { content: this.contentService.trimText(chapter.title, 200) },
-            },
-          ],
-        },
-        Chapter: {
-          number: chapter.chapter,
-        },
-      },
+      properties: properties as any,
     });
   }
 

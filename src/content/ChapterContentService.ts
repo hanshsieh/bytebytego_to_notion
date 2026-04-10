@@ -72,7 +72,19 @@ export class ChapterContentService {
       try {
         const nextData = JSON.parse(nextDataRaw) as {
           props?: {
-            pageProps?: { toc?: Array<{ chapter?: number; title?: string; id?: string; free?: boolean }> };
+            pageProps?: {
+              toc?: Array<{
+                chapter?: number;
+                title?: string;
+                id?: string;
+                free?: boolean;
+                chapterGroup?: string;
+                chapter_group?: string;
+                group?: string;
+                section?: string;
+                sectionTitle?: string;
+              }>;
+            };
           };
         };
         const toc = nextData.props?.pageProps?.toc ?? [];
@@ -84,6 +96,13 @@ export class ChapterContentService {
               title: item.title?.trim() || item.id || `Chapter ${index}`,
               url: `${coursePrefix}/${item.id}`,
               isFree: typeof item.free === "boolean" ? item.free : null,
+              chapterGroup:
+                item.chapterGroup?.trim() ||
+                item.chapter_group?.trim() ||
+                item.group?.trim() ||
+                item.section?.trim() ||
+                item.sectionTitle?.trim() ||
+                this.inferChapterGroupFromTocId(item.id),
             }));
         }
       } catch {
@@ -118,6 +137,7 @@ export class ChapterContentService {
             .join(" "),
           url,
           isFree: null,
+          chapterGroup: this.inferChapterGroupFromUrl(url, coursePrefix),
         };
       });
   }
@@ -145,6 +165,43 @@ export class ChapterContentService {
     }
 
     return { ...fallback, title, chapter };
+  }
+
+  private inferChapterGroupFromTocId(id: string | undefined): string | null {
+    if (!id) {
+      return null;
+    }
+    const normalized = id.replace(/^\/+|\/+$/g, "");
+    if (!normalized.includes("/")) {
+      return null;
+    }
+    const groupSlug = normalized.split("/")[0]?.trim();
+    if (!groupSlug) {
+      return null;
+    }
+    return groupSlug
+      .split("-")
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(" ");
+  }
+
+  private inferChapterGroupFromUrl(url: string, coursePrefix: string): string | null {
+    const normalizedPrefix = coursePrefix.replace(/\/+$/, "");
+    if (!url.startsWith(`${normalizedPrefix}/`)) {
+      return null;
+    }
+    const suffix = url.slice(normalizedPrefix.length + 1).replace(/^\/+|\/+$/g, "");
+    if (!suffix.includes("/")) {
+      return null;
+    }
+    const groupSlug = suffix.split("/")[0]?.trim();
+    if (!groupSlug) {
+      return null;
+    }
+    return groupSlug
+      .split("-")
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+      .join(" ");
   }
 
   public renderChapterContentFromNextData(html: string): string | null {

@@ -30,6 +30,10 @@ cp config.example.json config.json
   - If the title property exists but is not named `Title`, it is renamed to `Title`.
   - If `Chapter` exists but is not type `number`, the CLI fails fast with an error.
   - If `Chapter` is missing, it is created as type `number`.
+  - `Chapter Group` is optional. If present, it must be type `select`.
+    When a chapter includes group metadata, that value is written to `Chapter Group`.
+    If any chapter includes group metadata but the database does not have `Chapter Group`, the CLI creates `Chapter Group` (type: `select`) before importing.
+    In `--dry-run` mode, schema writes are disabled, so this case fails with a clear error.
 - `ebookUrl`
   ByteByteGo ebook URL, such as `https://bytebytego.com/courses/system-design-interview`
 - `notionApiKey`

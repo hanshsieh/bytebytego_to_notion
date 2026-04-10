@@ -21,11 +21,13 @@ export type Chapter = {
   title: string;
   url: string;
   isFree: boolean | null;
+  chapterGroup: string | null;
 };
 
 export type NotionTarget = {
   databaseId: string;
   dataSourceId: string | null;
+  hasChapterGroupProperty: boolean;
 };
 
 export type NotionRichText = Array<Record<string, unknown>>;
