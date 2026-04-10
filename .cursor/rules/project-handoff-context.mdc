@@ -1,9 +1,9 @@
 ---
-description: Persistent context for ByteByteGo to Notion archiver sessions
+description: Project context and agent behaviors
 alwaysApply: true
 ---
 
-# ByteByteGo Archiver Session Context
+# ByteByteGo Archiver
 
 This project is a TypeScript CLI that imports ByteByteGo course chapters into a Notion database.
 

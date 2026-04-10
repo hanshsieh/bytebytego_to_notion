@@ -643,7 +643,22 @@ export class ChapterContentService {
     if (!m) {
       return "plain text";
     }
-    return m[1].toLowerCase();
+    const detected = m[1].toLowerCase();
+    const notionLanguageAliases: Record<string, string> = {
+      cpp: "c++",
+      cxx: "c++",
+      "c#": "c#",
+      csharp: "c#",
+      sh: "shell",
+      shellscript: "shell",
+      plaintext: "plain text",
+      text: "plain text",
+      md: "markdown",
+      yml: "yaml",
+      js: "javascript",
+      ts: "typescript",
+    };
+    return notionLanguageAliases[detected] ?? detected;
   }
 
   /**
