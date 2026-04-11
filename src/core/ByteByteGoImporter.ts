@@ -373,12 +373,7 @@ export class ByteByteGoImporter {
     if (this.cancellation.isCancelled()) {
       return { chapter: fallback, chapterStatus: { status: "cancelled" } };
     }
-    if (fallback.isFree === false) {
-      return {
-        chapter: fallback,
-        chapterStatus: { status: "error", reason: "Non-free chapter, cannot access without subscription" },
-      };
-    }
+    // TOC marks paid chapters as free:false for everyone; subscribers still get HTML with a valid cookie.
 
     let html: string;
     try {

@@ -47,6 +47,7 @@ cp config.example.json config.json
   - Go to the *Network* tab.
   - Clear the existing network logs, and refresh the page (F5)
   - Select the first network log, and copy the `Cookie` in the request header.
+  - The course table of contents may label chapters as non-free; the CLI still requests each chapter using this cookie. If your account can open the chapter in the browser, the import can fetch it.
 
 ## Usage
 
