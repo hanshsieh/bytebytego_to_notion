@@ -1,8 +1,5 @@
 import * as cheerio from "cheerio";
 import type { AnyNode, Element, Text as DomText } from "domhandler";
-import React from "react";
-import * as jsxRuntime from "react/jsx-runtime";
-import { renderToStaticMarkup } from "react-dom/server";
 import type { Chapter, InternalBlock, NotionRichText } from "../types.js";
 
 type InlineTextSegment = {
@@ -211,57 +208,13 @@ export class ChapterContentService {
       return null;
     }
 
-    let code = "";
     try {
-      const nextData = JSON.parse(nextDataRaw) as { props?: { pageProps?: { code?: string } } };
-      code = nextData.props?.pageProps?.code ?? "";
-    } catch {
-      return null;
-    }
-    if (!code) {
-      return null;
-    }
-
-    try {
-      const factory = new Function("_jsx_runtime", "React", `${code}`);
-      const moduleObj = factory(jsxRuntime, React) as {
-        default?: (props?: Record<string, unknown>) => unknown;
+      const nextData = JSON.parse(nextDataRaw) as {
+        props?: {
+          pageProps?: Record<string, unknown>;
+        };
       };
-      const renderable = moduleObj?.default as ((props?: Record<string, unknown>) => unknown) | undefined;
-      if (typeof renderable !== "function") {
-        return null;
-      }
-
-      const dynamicComponents: Record<string, unknown> = {};
-      const defaultComponentNames = [
-        "Figure",
-        "Image",
-        "Code",
-        "Table",
-        "Callout",
-        "Quiz",
-        "Youtube",
-        "Video",
-        "Tweet",
-        "Mermaid",
-      ];
-      for (const name of defaultComponentNames) {
-        dynamicComponents[name] = this.makeDynamicComponent(name);
-      }
-
-      const requiredReg = /[A-Za-z_$][A-Za-z0-9_$]*\("([A-Z][A-Za-z0-9_]*)",!0\)/g;
-      let matched = requiredReg.exec(code);
-      while (matched) {
-        const name = matched[1];
-        if (!dynamicComponents[name]) {
-          dynamicComponents[name] = this.makeDynamicComponent(name);
-        }
-        matched = requiredReg.exec(code);
-      }
-
-      return renderToStaticMarkup(
-        React.createElement(renderable as any, { components: dynamicComponents } as any),
-      );
+      return this.extractRenderableHtml(nextData.props?.pageProps);
     } catch {
       return null;
     }
@@ -445,33 +398,29 @@ export class ChapterContentService {
     return this.chunkText(normalized, 1800, options).map((content) => ({ type: "text", text: { content } }));
   }
 
-  private makeDynamicComponent(name: string) {
-    return (props: Record<string, unknown>) => {
-      const children = props?.children ?? null;
-      const lowered = name.toLowerCase();
-      if (lowered === "image" || lowered === "img") {
-        return React.createElement("img", {
-          src: String(props?.src ?? ""),
-          alt: String(props?.alt ?? ""),
-        });
+  private extractRenderableHtml(pageProps: Record<string, unknown> | undefined): string | null {
+    if (!pageProps) {
+      return null;
+    }
+    const htmlFields = ["contentHtml", "html", "renderedHtml", "articleHtml", "content"];
+    for (const field of htmlFields) {
+      const candidate = pageProps[field];
+      if (typeof candidate !== "string") {
+        continue;
       }
-      if (lowered === "figure") {
-        return React.createElement(
-          "figure",
-          null,
-          children as any,
-          props?.caption ? React.createElement("figcaption", null, String(props.caption)) : null,
-        );
+      const trimmed = candidate.trim();
+      if (trimmed.length === 0) {
+        continue;
       }
-      if (lowered === "code") {
-        const codeText = typeof props?.code === "string" ? props.code : String(children ?? "");
-        return React.createElement("pre", null, React.createElement("code", null, codeText));
+      if (this.looksLikeHtml(trimmed)) {
+        return trimmed;
       }
-      if (lowered === "table") {
-        return React.createElement("table", null, children as any);
-      }
-      return React.createElement("div", { "data-component": name }, children as any);
-    };
+    }
+    return null;
+  }
+
+  private looksLikeHtml(value: string): boolean {
+    return /<\s*[a-z][^>]*>/i.test(value);
   }
 
   private chunkText(value: string, max = 1800, options: { preserveWhitespace?: boolean } = {}): string[] {
