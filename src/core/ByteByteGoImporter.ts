@@ -16,7 +16,7 @@ export class ByteByteGoImporter {
     const notion = this.createNotionClient(config.notionApiKey);
 
     console.log(`[1/4] Validating Notion database schema: ${databaseId}`);
-    let notionTarget = await this.ensureDatabaseSchema(notion, databaseId);
+    let notionTarget = await this.ensureDatabaseSchema(notion, databaseId, args.dryRun);
     console.log("Schema validation passed.");
 
     console.log(`[2/4] Fetching course entry page: ${config.ebookUrl}`);
@@ -142,7 +142,7 @@ export class ByteByteGoImporter {
     return new Client({ auth, fetch: limitedFetch });
   }
 
-  private async ensureDatabaseSchema(notion: Client, databaseId: string): Promise<NotionTarget> {
+  private async ensureDatabaseSchema(notion: Client, databaseId: string, dryRun: boolean): Promise<NotionTarget> {
     const db = await notion.databases.retrieve({ database_id: databaseId });
     if (db.object !== "database") {
       throw new Error("The specified Notion object is not a database");
@@ -173,6 +173,11 @@ export class ByteByteGoImporter {
       if (props.Title && props.Title.type !== "title") {
         throw new Error("Cannot rename title property to `Title` because `Title` already exists with non-title type");
       }
+      if (dryRun) {
+        throw new Error(
+          "Notion title property must be named `Title`, but schema updates are required. Dry-run mode does not write schema changes.",
+        );
+      }
       const updatePayload = {
         properties: {
           [currentTitleName]: {
@@ -197,6 +202,11 @@ export class ByteByteGoImporter {
       throw new Error("Notion database has `Chapter` but it is not type `number`");
     }
     if (!chapterProp) {
+      if (dryRun) {
+        throw new Error(
+          "Notion database is missing `Chapter` (number), but schema updates are required. Dry-run mode does not write schema changes.",
+        );
+      }
       const updatePayload = {
         properties: {
           Chapter: {
